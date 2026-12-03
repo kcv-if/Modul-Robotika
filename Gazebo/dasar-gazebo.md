@@ -17,6 +17,7 @@ graph TD
     C --> D["6-7. Robot dalam SDF<br/>link, joint, roda, keyboard"]
     D --> E["8. Robot di ROS<br/>jembatan, tf2, RViz2"]
     E --> F["9. Sensor<br/>lidar dan kamera"]
+    E --> G["10. URDF dan xacro<br/>robot yang sama, format ROS"]
 
     style B fill:#2d6a4f,color:#fff
     style E fill:#9d0208,color:#fff
@@ -857,7 +858,252 @@ Di RViz2 dengan Fixed Frame `odom`, tambahkan:
 
 Kotak merah berada 2 meter dari titik nol dan tebalnya 0.5 meter, jadi sisi depannya di `x` 1.75. Selama robot belum bergerak, sinar lidar yang menghadap lurus ke depan harus membaca 1.75. Kendarai robot dengan tombol panah dan lihat titik-titiknya bergeser.
 
-## 10. Kesalahan yang paling sering terjadi
+## 10. Robot yang sama dalam URDF dan xacro
+
+Banyak robot yang akan kalian temui, termasuk contoh-contoh di internet, ditulis dalam URDF, bukan SDF. URDF adalah format deskripsi robot milik ROS. Isinya sama-sama link dan joint, tapi ada beberapa perbedaan:
+
+| | SDF | URDF |
+|---|---|---|
+| Posisi link | `<pose>` di link | `<origin>` di joint. Frame link anak berada di titik asal joint-nya |
+| Roda | `revolute` dengan batas `1e16` | `continuous` |
+| Plugin Gazebo | Langsung di dalam `<model>` | Dibungkus `<gazebo>`, karena ROS tidak mengenalnya |
+| Gesekan | `<surface>` di collision | `<gazebo reference="nama_link">` |
+| Masuk ke dunia | `<include>` di file dunia | Dikirim ke server Gazebo yang sudah jalan |
+
+Gazebo tidak membaca URDF secara langsung. Saat robot dikirim ke server, URDF diubah dulu menjadi SDF. Joint `continuous` diubah menjadi `revolute` tanpa batas, jadi masalah roda terkunci di bagian 6 tidak terjadi di sini.
+
+URDF juga tidak punya variabel atau rumus. Roda kiri dan kanan harus ditulis dua kali, dan angka inersia dihitung sendiri. Karena itu URDF hampir selalu ditulis dengan xacro, bahasa makro untuk XML. File xacro berisi variabel, rumus, dan makro, lalu perintah `xacro` mengubahnya menjadi URDF biasa.
+
+| Xacro | Gunanya |
+|---|---|
+| `<xacro:property name="r" value="0.05"/>` | Variabel |
+| `${r * 2}` | Rumus. Boleh memakai variabel dan `pi` |
+| `<xacro:macro name="roda" params="nama y">` | Potongan XML yang bisa dipakai berkali-kali dengan isi berbeda |
+| `<xacro:roda nama="kiri" y="0.17"/>` | Memakai makro |
+
+Buat folder baru:
+
+```bash
+cd ~/ros2_ws/src/latihan_gazebo
+mkdir urdf
+```
+
+Buat file `~/ros2_ws/src/latihan_gazebo/urdf/robot.urdf.xacro`. Robotnya sama persis dengan `robot.sdf` di bagian 6 dan 7: ukuran, massa, nama link, dan nama joint-nya sama.
+
+```xml
+<?xml version="1.0"?>
+<robot name="robot" xmlns:xacro="http://www.ros.org/wiki/xacro">
+
+  <xacro:property name="badan_x" value="0.4"/>
+  <xacro:property name="badan_y" value="0.3"/>
+  <xacro:property name="badan_z" value="0.1"/>
+  <xacro:property name="badan_m" value="2.0"/>
+  <xacro:property name="roda_r" value="0.05"/>
+  <xacro:property name="roda_h" value="0.04"/>
+  <xacro:property name="roda_m" value="0.2"/>
+  <xacro:property name="roda_y" value="0.17"/>
+
+  <!-- Badan. Titik asalnya di lantai, tepat di bawah poros roda -->
+  <link name="base_link">
+    <inertial>
+      <origin xyz="0 0 0.075"/>
+      <mass value="${badan_m}"/>
+      <inertia ixx="${badan_m / 12 * (badan_y**2 + badan_z**2)}" ixy="0" ixz="0"
+               iyy="${badan_m / 12 * (badan_x**2 + badan_z**2)}" iyz="0"
+               izz="${badan_m / 12 * (badan_x**2 + badan_y**2)}"/>
+    </inertial>
+    <visual name="badan_visual">
+      <origin xyz="0 0 0.075"/>
+      <geometry><box size="${badan_x} ${badan_y} ${badan_z}"/></geometry>
+      <material name="biru"><color rgba="0.1 0.3 0.8 1"/></material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0.075"/>
+      <geometry><box size="${badan_x} ${badan_y} ${badan_z}"/></geometry>
+    </collision>
+
+    <!-- Bola penyangga di belakang -->
+    <visual name="caster_visual">
+      <origin xyz="-0.15 0 0.025"/>
+      <geometry><sphere radius="0.025"/></geometry>
+    </visual>
+    <collision>
+      <origin xyz="-0.15 0 0.025"/>
+      <geometry><sphere radius="0.025"/></geometry>
+    </collision>
+  </link>
+
+  <!-- Badan licin, supaya bola penyangga tidak mengerem robot -->
+  <gazebo reference="base_link">
+    <mu1>0</mu1>
+    <mu2>0</mu2>
+  </gazebo>
+
+  <!-- Satu makro untuk dua roda -->
+  <xacro:macro name="roda" params="nama y">
+    <link name="roda_${nama}">
+      <inertial>
+        <mass value="${roda_m}"/>
+        <inertia ixx="${roda_m / 12 * (3 * roda_r**2 + roda_h**2)}" ixy="0" ixz="0"
+                 iyy="${roda_m / 12 * (3 * roda_r**2 + roda_h**2)}" iyz="0"
+                 izz="${roda_m * roda_r**2 / 2}"/>
+      </inertial>
+      <visual name="visual">
+        <geometry><cylinder radius="${roda_r}" length="${roda_h}"/></geometry>
+        <material name="hitam"><color rgba="0.1 0.1 0.1 1"/></material>
+      </visual>
+      <collision>
+        <geometry><cylinder radius="${roda_r}" length="${roda_h}"/></geometry>
+      </collision>
+    </link>
+    <joint name="roda_${nama}_joint" type="continuous">
+      <parent link="base_link"/>
+      <child link="roda_${nama}"/>
+      <origin xyz="0.1 ${y} ${roda_r}" rpy="${-pi / 2} 0 0"/>
+      <axis xyz="0 0 1"/>
+    </joint>
+  </xacro:macro>
+
+  <xacro:roda nama="kiri" y="${roda_y}"/>
+  <xacro:roda nama="kanan" y="${-roda_y}"/>
+
+  <!-- Plugin Gazebo, sama dengan di robot.sdf -->
+  <gazebo>
+    <plugin filename="gz-sim-diff-drive-system" name="gz::sim::systems::DiffDrive">
+      <left_joint>roda_kiri_joint</left_joint>
+      <right_joint>roda_kanan_joint</right_joint>
+      <wheel_separation>${2 * roda_y}</wheel_separation>
+      <wheel_radius>${roda_r}</wheel_radius>
+      <topic>/cmd_vel</topic>
+      <odom_topic>/odom</odom_topic>
+      <tf_topic>/tf</tf_topic>
+      <frame_id>odom</frame_id>
+      <child_frame_id>base_link</child_frame_id>
+      <odom_publish_frequency>30</odom_publish_frequency>
+    </plugin>
+    <plugin filename="gz-sim-joint-state-publisher-system" name="gz::sim::systems::JointStatePublisher">
+      <topic>/joint_states</topic>
+    </plugin>
+  </gazebo>
+
+</robot>
+```
+
+| Bagian | Kenapa begitu |
+|---|---|
+| `xmlns:xacro` | Wajib ada. Tanpa ini, tag `xacro:` tidak dikenali |
+| `<origin>` di joint roda | Posisi roda ditulis di joint, bukan di link. Angkanya sama dengan `<pose>` roda di `robot.sdf` |
+| `rpy="${-pi / 2} 0 0"` | Sama dengan `-1.5708` di SDF. Silinder ditidurkan supaya porosnya menghadap ke samping |
+| `<inertia>` dengan `${...}` | Rumus benda pejal dari bagian 6, sekarang dihitung xacro. Ganti `badan_m` dan inersianya ikut berubah |
+| `ixy`, `ixz`, `iyz` | URDF mewajibkan keenam angka inersia ditulis, walaupun nol |
+| `<gazebo reference="base_link">` | Gesekan nol untuk semua collision di `base_link`. Badan tidak pernah menyentuh lantai, jadi yang terpengaruh cuma bola penyangga |
+| `<collision>` tanpa `name` | Kalau collision diberi nama, `<mu1>` dan `<mu2>` diabaikan diam-diam saat URDF diubah ke SDF, dan bola penyangga kembali mengerem robot |
+| `wheel_separation` dari `${2 * roda_y}` | Ikut berubah kalau jarak roda diubah, jadi tidak bisa lupa disamakan |
+| `<gazebo>` tanpa `reference` | Plugin untuk seluruh robot. Isinya disalin apa adanya ke SDF |
+
+Periksa hasilnya dari folder `urdf`:
+
+```bash
+cd ~/ros2_ws/src/latihan_gazebo/urdf
+xacro robot.urdf.xacro > /tmp/robot.urdf
+gz sdf -p /tmp/robot.urdf
+```
+
+`xacro` menulis URDF biasa: semua `${...}` sudah berubah menjadi angka, dan makro roda sudah menjadi dua link dan dua joint. `gz sdf -p` menampilkan SDF yang nanti dibaca Gazebo dari URDF itu.
+
+Dunia untuk robot ini tidak boleh berisi `<include>` robot SDF. Kalau sudah ada model bernama `robot`, Gazebo diam-diam menolak robot kedua, dan yang kalian kendarai ternyata robot SDF. Salin `arena.sdf` menjadi `~/ros2_ws/src/latihan_gazebo/sdf/arena_urdf.sdf`, lalu hapus blok `<include>` di dalamnya. Plugin tombol panah dari bagian 7 tetap ada di dunia, jadi tombol panah tetap bisa dipakai.
+
+Buat file `~/ros2_ws/src/latihan_gazebo/launch/sim_urdf.launch.py`:
+
+```python
+import os
+
+import xacro
+from ament_index_python.packages import get_package_share_directory
+from launch import LaunchDescription
+from launch.actions import IncludeLaunchDescription
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch_ros.actions import Node
+
+
+def generate_launch_description():
+    pkg = get_package_share_directory('latihan_gazebo')
+    robot_description = xacro.process_file(
+        os.path.join(pkg, 'urdf', 'robot.urdf.xacro')).toxml()
+
+    gz_server = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(os.path.join(
+            get_package_share_directory('ros_gz_sim'), 'launch', 'gz_sim.launch.py')),
+        launch_arguments={'gz_args': f'-s -r {os.path.join(pkg, "sdf", "arena_urdf.sdf")}'}.items(),
+    )
+
+    return LaunchDescription([
+        gz_server,
+        Node(
+            package='robot_state_publisher',
+            executable='robot_state_publisher',
+            parameters=[{'robot_description': robot_description, 'use_sim_time': True}],
+        ),
+        Node(
+            package='ros_gz_sim',
+            executable='create',
+            arguments=['-topic', 'robot_description', '-name', 'robot'],
+        ),
+        Node(
+            package='ros_gz_bridge',
+            executable='parameter_bridge',
+            parameters=[{'config_file': os.path.join(pkg, 'config', 'bridge.yaml')}],
+        ),
+    ])
+```
+
+```mermaid
+graph LR
+    X["robot.urdf.xacro"] -->|"xacro"| RSP["robot_state_publisher"]
+    RSP -->|"/robot_description"| C["create"]
+    C -->|"kirim robot"| GZ["server Gazebo<br/>arena_urdf.sdf"]
+    GZ <-->|"/clock /cmd_vel /odom<br/>/tf /joint_states"| BR["parameter_bridge"]
+    BR -->|"/joint_states"| RSP
+
+    style GZ fill:#023e8a,color:#fff
+    style BR fill:#9d0208,color:#fff
+    style RSP fill:#2d6a4f,color:#fff
+```
+
+| Baris | Kenapa begitu |
+|---|---|
+| `xacro.process_file(...).toxml()` | Sama dengan perintah `xacro` di terminal, tapi hasilnya langsung jadi string. Tidak ada file URDF yang perlu disimpan |
+| `create` dengan `-topic robot_description` | Membaca deskripsi robot dari topic yang diterbitkan `robot_state_publisher`, lalu mengirimnya ke server Gazebo. Gazebo dan ROS dijamin memakai robot yang sama |
+| `-name robot` | Nama model di Gazebo. Sama dengan nama di bagian 6, jadi `gz model -m robot` tetap jalan |
+| Tanpa `AppendEnvironmentVariable` | Tidak ada `<include>`, jadi Gazebo tidak perlu mencari file robot |
+| `bridge.yaml` yang sama | Nama topic dan nama joint tidak berubah, jadi jembatannya juga tidak berubah |
+
+Di sini tidak ada node `joint_state_publisher` milik ROS. Tugasnya, melaporkan sudut joint ke `/joint_states`, sudah dikerjakan `JointStatePublisher` di Gazebo, sama seperti di bagian 8.
+
+Tambahkan folder `urdf` ke `data_files` di `setup.py`:
+
+```python
+        (os.path.join('share', package_name, 'urdf'), glob('urdf/*')),
+```
+
+Dan dependensinya di `package.xml`, di bawah dependensi dari bagian 8:
+
+```xml
+  <exec_depend>xacro</exec_depend>
+```
+
+Build ulang karena ada file baru, lalu jalankan:
+
+```bash
+cd ~/ros2_ws && colcon build --symlink-install && source install/setup.bash
+ros2 launch latihan_gazebo sim_urdf.launch.py
+```
+
+Buka `gz sim -g`, tambahkan Key Publisher, dan semua yang kalian lakukan di bagian 7 dan 8 berjalan sama: tombol panah, `ros2 topic pub /cmd_vel`, dan RViz2 dengan RobotModel dan TF. Peringatan KDL soal inersia `base_link` juga muncul lagi, dan tetap bisa diabaikan.
+
+Sensor dari bagian 9 belum ada di robot ini. Di URDF, elemen `<sensor>` ditaruh di dalam `<gazebo reference="base_scan">`, dengan link dan joint `fixed`-nya ditulis seperti link lain. `<gz_frame_id>` tetap wajib, karena alasan yang sama dengan di bagian 9.
+
+## 11. Kesalahan yang paling sering terjadi
 
 | Yang terlihat | Penyebab | Bagian |
 |---|---|---|
@@ -875,6 +1121,9 @@ Kotak merah berada 2 meter dari titik nol dan tebalnya 0.5 meter, jadi sisi depa
 | RViz2 berkedip, peringatan soal transform dari masa depan atau masa lalu | Sebagian node memakai jam dinding, sebagian jam simulasi. Pasang `use_sim_time` di semua node, termasuk RViz2 | 4, 8 |
 | `/scan` ada tapi RViz2 menolak menampilkannya | `frame_id` di header tidak ada di pohon tf2, biasanya karena `<gz_frame_id>` lupa ditulis | 9 |
 | `/scan` tidak pernah muncul di `gz topic -l` | Tipe sensor `lidar` bukan `gpu_lidar`, atau sistem `Sensors` tidak ada di file dunia | 5, 9 |
+| `xacro` menolak dengan `unbound prefix` | `xmlns:xacro` tidak ditulis di tag `<robot>` | 10 |
+| `create` mencetak `Entity creation successful`, tapi perubahan di file xacro tidak terlihat di Gazebo | Dunia yang dipakai masih berisi `<include>` robot SDF, dan Gazebo diam-diam menolak robot kedua yang bernama sama | 10 |
+| `create` diam tanpa pesan dan robot tidak pernah muncul | `robot_state_publisher` tidak jalan atau gagal membaca URDF, jadi `/robot_description` kosong. Lihat log-nya | 10 |
 
 ## Bacaan lanjutan
 
@@ -889,9 +1138,11 @@ Materi ini disusun untuk urutan perkuliahan kita. Penjelasan resmi yang lebih pa
 | Sensor | [Sensors](https://gazebosim.org/docs/harmonic/sensors/) |
 | Dunia SDF | [SDF worlds](https://gazebosim.org/docs/harmonic/sdf_worlds/) |
 | Format SDF lengkap | [SDFormat specification](http://sdformat.org/spec) |
+| URDF di Gazebo | [Spawn a URDF model](https://gazebosim.org/docs/harmonic/spawn_urdf/) |
+| Xacro | [Using Xacro to clean up your code](https://docs.ros.org/en/jazzy/Tutorials/Intermediate/URDF/Using-Xacro-to-Clean-Up-a-URDF-File.html) |
 
 ## Catatan teknis
 
-Semua diagram di materi ini, yaitu peta materi, diagram dua dunia di bagian 2, pohon link di bagian 6, dan alur launch file di bagian 8, ditulis dengan sintaks mermaid dan khusus dibuat untuk mata kuliah ini. Diagram mermaid tampil sebagai gambar kalau file dibuka lewat GitHub, GitLab, Obsidian, atau pratinjau markdown di VS Code. Di penampil markdown sederhana, isinya tampil sebagai teks dan masih terbaca.
+Semua diagram di materi ini, yaitu peta materi, diagram dua dunia di bagian 2, pohon link di bagian 6, dan alur launch file di bagian 8 dan 10, ditulis dengan sintaks mermaid dan khusus dibuat untuk mata kuliah ini. Diagram mermaid tampil sebagai gambar kalau file dibuka lewat GitHub, GitLab, Obsidian, atau pratinjau markdown di VS Code. Di penampil markdown sederhana, isinya tampil sebagai teks dan masih terbaca.
 
 Contoh keluaran di materi ini diambil dari ROS 2 Jazzy dan Gazebo Harmonic 8.15 di Ubuntu 24.04. Angka posisi dan stempel waktu di laptop kalian akan sedikit berbeda.
