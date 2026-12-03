@@ -18,6 +18,7 @@ graph TD
     D --> E["8. Robot di ROS<br/>jembatan, tf2, RViz2"]
     E --> F["9. Sensor<br/>lidar dan kamera"]
     E --> G["10. URDF dan xacro<br/>robot yang sama, format ROS"]
+    F --> H["11. Dari sensor ke roda<br/>tf2, LaserScan, node penghindar"]
 
     style B fill:#2d6a4f,color:#fff
     style E fill:#9d0208,color:#fff
@@ -1103,7 +1104,139 @@ Buka `gz sim -g`, tambahkan Key Publisher, dan semua yang kalian lakukan di bagi
 
 Sensor dari bagian 9 belum ada di robot ini. Di URDF, elemen `<sensor>` ditaruh di dalam `<gazebo reference="base_scan">`, dengan link dan joint `fixed`-nya ditulis seperti link lain. `<gz_frame_id>` tetap wajib, karena alasan yang sama dengan di bagian 9.
 
-## 11. Kesalahan yang paling sering terjadi
+## 11. Dari sensor ke roda
+
+Bagian ini memakai robot SDF dari bagian 9, karena robot URDF di bagian 10 belum punya lidar. Lewati bagian ini kalau kalian di macOS.
+
+Jalankan `ros2 launch latihan_gazebo sim.launch.py` dan `gz sim -g` seperti di bagian 9.
+
+### Pohon frame robot
+
+tf2 di bagian 8 `lanjutan-ros2.md` kalian pakai dengan turtlesim. Perintah yang sama berlaku untuk robot ini:
+
+```bash
+ros2 run tf2_tools view_frames
+ros2 run tf2_ros tf2_echo odom base_scan
+ros2 topic echo /tf_static --once
+ros2 topic echo /joint_states --once
+```
+
+| Perintah | Yang terlihat |
+|---|---|
+| `view_frames` | File `frames_<tanggal>.pdf` di folder tempat perintah dijalankan. Isinya pohon `odom`, `base_link`, lalu dua roda, `base_scan`, dan `camera_link` |
+| `tf2_echo odom base_scan` | Posisi lidar terhadap `odom`. tf2 menggabungkan transform `odom` ke `base_link` dari DiffDrive dengan transform `base_link` ke `base_scan` dari `robot_state_publisher` |
+| `echo /tf_static` | Dua transform `fixed`: `base_scan` dan `camera_link`. Roda tidak ada di sini karena joint-nya bisa bergerak |
+| `echo /joint_states` | Nama dan sudut kedua joint roda |
+
+Frame `map` belum ada. Frame itu diterbitkan oleh SLAM atau lokalisasi, yang tidak dibahas di materi ini. Untuk robot ini, frame paling atas adalah `odom`.
+
+### Isi pesan LaserScan
+
+```bash
+ros2 topic echo /scan --once
+```
+
+| Field | Nilainya | Artinya |
+|---|---|---|
+| `header.frame_id` | `base_scan` | Frame tempat jarak diukur |
+| `angle_min`, `angle_max` | `-3.14159`, `3.14159` | Sudut sinar pertama dan terakhir, dalam radian. Sudut 0 adalah arah depan robot |
+| `angle_increment` | `0.0175` | Jarak sudut antar sinar, sekitar 1 derajat |
+| `range_min`, `range_max` | `0.12`, `8.0` | Di luar rentang ini, jarak ditulis `inf` |
+| `ranges` | 360 angka | Jarak setiap sinar, dalam meter |
+
+`ranges[i]` adalah jarak pada sudut `angle_min + i * angle_increment`. Sinar pertama menghadap ke belakang, dan sinar di tengah, `ranges[180]`, menghadap lurus ke depan.
+
+### Node penghindar halangan
+
+Node ini adalah loop robotika paling kecil: baca lidar, putuskan, kirim perintah ke roda.
+
+```
+lidar -> /scan -> node -> /cmd_vel -> DiffDrive -> roda
+```
+
+Buat file `~/ros2_ws/src/latihan_gazebo/latihan_gazebo/reactive_avoidance.py`:
+
+```python
+import rclpy
+from geometry_msgs.msg import Twist
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import LaserScan
+
+
+class ReactiveAvoidance(Node):
+    def __init__(self):
+        super().__init__('reactive_avoidance')
+        self.create_subscription(
+            LaserScan, '/scan', self.scan_cb,
+            qos_profile_sensor_data)
+        self.pub = self.create_publisher(
+            Twist, '/cmd_vel', 10)
+
+    def scan_cb(self, msg):
+        mid = len(msg.ranges) // 2
+        front = min(msg.ranges[mid - 10:mid + 10])
+        cmd = Twist()
+        if front < 0.5:
+            cmd.angular.z = 0.8   # putar
+        else:
+            cmd.linear.x = 0.25   # maju
+        self.pub.publish(cmd)
+
+
+def main():
+    rclpy.init()
+    node = ReactiveAvoidance()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+```
+
+| Baris | Kenapa begitu |
+|---|---|
+| `qos_profile_sensor_data` | Profil `BEST_EFFORT` dari bagian 9 `lanjutan-ros2.md`. Subscriber ini tersambung ke publisher sensor apa pun pengaturannya |
+| `mid = len(msg.ranges) // 2` | Sinar di tengah adalah sinar yang menghadap ke depan |
+| `msg.ranges[mid - 10:mid + 10]` | 20 sinar, sekitar 20 derajat di depan robot. `min` mengambil halangan yang paling dekat |
+| `front < 0.5` | Lidar ada di tengah robot dan badan robot menonjol 0.2 m ke depan, jadi masih tersisa 0.3 m sebelum menabrak |
+| `cmd.angular.z = 0.8` | Berputar di tempat ke kiri sampai depannya kosong |
+| `self.pub.publish(cmd)` di setiap scan | Perintah dikirim 10 kali per detik, mengikuti lidar. Robot berhenti berputar begitu depannya kosong |
+
+Jembatan dari bagian 9 menerbitkan `/scan` dengan `RELIABLE`, jadi subscriber biasa dengan depth `10` juga akan menerima datanya. Driver lidar asli sering menerbitkan dengan `BEST_EFFORT`, dan di sana subscriber biasa tidak menerima apa pun. Kalau `ros2 topic echo` menampilkan data tapi node kalian diam, periksa QoS lebih dulu.
+
+Daftarkan node di `setup.py`, di dalam `entry_points`:
+
+```python
+    entry_points={
+        'console_scripts': [
+            'reactive_avoidance = latihan_gazebo.reactive_avoidance:main',
+        ],
+    },
+```
+
+Dan dependensinya di `package.xml`, di bawah dependensi dari bagian 8:
+
+```xml
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+```
+
+Build ulang, lalu jalankan di terminal baru selagi launch file dari bagian 9 masih berjalan:
+
+```bash
+cd ~/ros2_ws && colcon build --symlink-install && source install/setup.bash
+ros2 run latihan_gazebo reactive_avoidance
+```
+
+Robot maju ke kotak merah, berhenti kira-kira 20 cm sebelum menyentuhnya, berputar ke kiri sampai depannya kosong, lalu maju lagi menjauhi kotak. Robot tidak berhenti tepat saat jarak 0.5 terbaca, karena perintah baru dikirim setiap scan dan badan robot masih meluncur sebentar. Kalau tidak ada halangan lagi, robot terus maju sampai jatuh dari tepi lantai. Hentikan node dengan Ctrl-C. Robot tetap bergerak dengan perintah terakhirnya, jadi tekan `K` di jendela Gazebo untuk menghentikannya.
+
+Node ini tidak tahu sedang bicara dengan simulasi. Selama robot asli menerbitkan `/scan` dan menerima `/cmd_vel`, node yang sama bisa dipindahkan tanpa diubah, seperti yang dijanjikan di bagian 1.
+
+## 12. Kesalahan yang paling sering terjadi
 
 | Yang terlihat | Penyebab | Bagian |
 |---|---|---|
@@ -1124,6 +1257,7 @@ Sensor dari bagian 9 belum ada di robot ini. Di URDF, elemen `<sensor>` ditaruh 
 | `xacro` menolak dengan `unbound prefix` | `xmlns:xacro` tidak ditulis di tag `<robot>` | 10 |
 | `create` mencetak `Entity creation successful`, tapi perubahan di file xacro tidak terlihat di Gazebo | Dunia yang dipakai masih berisi `<include>` robot SDF, dan Gazebo diam-diam menolak robot kedua yang bernama sama | 10 |
 | `create` diam tanpa pesan dan robot tidak pernah muncul | `robot_state_publisher` tidak jalan atau gagal membaca URDF, jadi `/robot_description` kosong. Lihat log-nya | 10 |
+| `ros2 topic echo /scan` menampilkan data, tapi node kalian tidak menerima apa pun | QoS tidak cocok. Pakai `qos_profile_sensor_data` di subscriber sensor | 11 |
 
 ## Bacaan lanjutan
 
